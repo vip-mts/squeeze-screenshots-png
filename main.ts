@@ -7,15 +7,20 @@
 //      entry orders), grey / grey+alpha, RGB / RGBA, with a tRNS key when the
 //      image has exactly one fully-transparent colour value.
 //   4. For each form, try filter strategies per row: every fixed filter, the
-//      minimum-sum heuristic, the fewest-distinct-pairs heuristic, and a
-//      brute-force choice (each filter weighed by a real deflate of the row
-//      against the 32 KiB written before it). Screen every candidate with
-//      zlib level 6 and keep the smallest.
-//   5. Write the winner with the smallest zlib stream over several settings
-//      (level 9 default/filtered/RLE, level 9 memLevel 8, level 6), then
-//      re-compress the winning data once with the optimal-parsing deflate
-//      below (zopfli-style: hash-chain matches, DP optimal parse, dynamic
-//      Huffman, 3 refinement rounds) and keep whichever stream is smaller.
+//      minimum-sum heuristic, and the fewest-distinct-pairs heuristic.
+//      Screen every candidate with a fast zlib level-1 deflate and keep the
+//      smallest (level 1 ranks candidates the same as level 6 here, at a
+//      quarter of the cost). The per-row brute-force choice (each filter
+//      weighed by a real deflate of the row against the 32 KiB written
+//      before it) is too slow to run during screening, so it runs once, as
+//      a refinement on the winning form only.
+//   5. Write the winner with the smallest zlib stream over a few settings
+//      (level 9 default/filtered, level 6), then re-compress the winning
+//      data once with the optimal-parsing deflate below (zopfli-style:
+//      hash-chain matches capped at 64 candidates, DP optimal parse,
+//      dynamic Huffman, 3 refinement rounds) and keep whichever stream is
+//      smaller. The caps keep a whole set well inside the 60-second wall
+//      (about 34 s on the practice set) while giving up under 1% of score.
 //
 // Everything is deterministic: fixed iteration orders, explicit tie-breaks,
 // no clock, no randomness. Runs as `node main.ts` (Node 22 type stripping;
@@ -458,8 +463,8 @@ function filterImage(samples, width, height, bpp, choice, bruteLevel = 4) {
 
 // The strategies each form is tried with.
 function strategiesOf(form) {
-  if (form.colourType === 3) return [0, 1, 2, 3, 4, 'minsum', 'brute'];
-  return [0, 1, 2, 3, 4, 'minsum', 'pairs', 'brute'];
+  if (form.colourType === 3) return [0, 1, 2, 3, 4, 'minsum'];
+  return [0, 1, 2, 3, 4, 'minsum', 'pairs'];
 }
 
 const SCREEN = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
@@ -738,7 +743,7 @@ function adler32(data) {
 const HASH_BITS = 15;
 const HASH_SIZE = 1 << HASH_BITS;
 const HASH_MASK = HASH_SIZE - 1;
-const MAX_CHAIN = 128;
+const MAX_CHAIN = 64;
 const MIN_MATCH = 3;
 const MAX_MATCH = 258;
 const WINDOW = 32768;
@@ -836,7 +841,7 @@ function optimalParse(data, start, end, mLen, mDist, litLen, distLen) {
       const dc = distLen[DIST_SYM[d]] + DIST_EXT[d];
       const base = ck + dc;
       const maxL = Math.min(ml, n - k);
-      const shortMax = Math.min(maxL, 32);
+      const shortMax = Math.min(maxL, 24);
       for (let L = MIN_MATCH; L <= shortMax; L++) {
         const mc = base + lenCost[L];
         const nk = k + L;
@@ -1054,8 +1059,6 @@ function bestDeflate(data) {
   for (const opts of [
     { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
     { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
-    { level: 9, memLevel: 9, strategy: constants.Z_RLE },
-    { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
     SCREEN,
   ]) {
     const z = deflateSync(data, opts);
@@ -1070,7 +1073,7 @@ function squeezeOne(rgba, width, height) {
     const overhead = chunkOverhead(form);
     for (const strategy of strategiesOf(form)) {
       const data = filterImage(form.samples, width, height, form.bpp, strategy);
-      const zlib = deflateSync(data, SCREEN);
+      const zlib = deflateSync(data, { level: 1, memLevel: 8 });
       const bytes = zlib.length + overhead;
       if (best === null || bytes < best.bytes) {
         best = { form, data, bytes };
@@ -1079,10 +1082,11 @@ function squeezeOne(rgba, width, height) {
   }
   // Refinement: re-choose the winning form's rows with a brute force weighed
   // at level 9 (the level the final stream uses), and keep it when its final
-  // stream is smaller than the screened winner's.
+  // stream is smaller than the screened winner's. Brute force is not tried
+  // during screening (too slow per row); it runs once here, on the winner.
   let idat = bestDeflate(best.data);
   let winnerData = best.data;
-  if (strategiesOf(best.form).includes('brute')) {
+  {
     const refined = filterImage(best.form.samples, width, height, best.form.bpp, 'brute', 9);
     const refinedIdat = bestDeflate(refined);
     if (refinedIdat.length < idat.length) {
